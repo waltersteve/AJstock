@@ -1,0 +1,105 @@
+name: AJstock A-Share Trading Day Reminder
+
+on:
+  schedule:
+    # A股开盘前提醒：北京时间 08:50（UTC 00:50），预留 GitHub Actions 调度延迟
+    - cron: '50 0 * * 1-5'
+    # A股收盘前半小时提醒：北京时间 14:20（UTC 06:20），在 15:00 收盘前送达
+    - cron: '20 6 * * 1-5'
+
+  workflow_dispatch:
+    inputs:
+      session:
+        description: '提醒时段'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - pre_open
+          - pre_close
+      force_run:
+        description: '强制运行（跳过交易日检查，适合周末测试）'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: '演练模式（只生成报告不发邮件）'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ajstock-reminder
+  cancel-in-progress: false
+
+jobs:
+  remind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup Go (optional TDX market service)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Build & start local TDX HTTP service (best-effort)
+        run: |
+          if git clone --depth 1 https://github.com/injoyai/tdx.git /tmp/tdx; then
+            (cd /tmp/tdx && go build -o /tmp/tdx_service ./example/HTTPServer) || true
+          fi
+          if [ -x /tmp/tdx_service ]; then
+            nohup /tmp/tdx_service > /tmp/tdx.log 2>&1 &
+            for i in $(seq 1 15); do
+              if curl -fsS http://127.0.0.1:8080/api/health >/dev/null 2>&1; then
+                echo "TDX service ready"
+                break
+              fi
+              sleep 1
+            done
+          else
+            echo "TDX service unavailable, will fall back to Eastmoney/Tencent"
+          fi
+
+      - name: Run AJstock reminder & send email
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          DEEPSEEK_BASE_URL: ${{ vars.DEEPSEEK_BASE_URL || secrets.DEEPSEEK_BASE_URL || 'https://api.deepseek.com/v1' }}
+          DEEPSEEK_MODEL: ${{ vars.DEEPSEEK_MODEL || secrets.DEEPSEEK_MODEL || 'deepseek-chat' }}
+          EMAIL_SENDER: ${{ vars.EMAIL_SENDER || secrets.EMAIL_SENDER }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_RECEIVERS: ${{ vars.EMAIL_RECEIVERS || secrets.EMAIL_RECEIVERS }}
+          STOCK_LIST: ${{ vars.STOCK_LIST || secrets.STOCK_LIST }}
+        run: |
+          ARGS="--session ${{ github.event.inputs.session || 'auto' }} --workers 12"
+          if [ "${{ github.event.inputs.force_run }}" = "true" ]; then
+            ARGS="$ARGS --force"
+          fi
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            ARGS="$ARGS --dry-run"
+          fi
+          python3 scripts/cloud_notify.py $ARGS
+
+      - name: Upload reminder reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ajstock-reminder-${{ github.run_number }}
+          path: |
+            data/cloud_reminder_latest.md
+            data/cloud_reminder_latest.html
+            data/scan_latest.json
+            data/scan_latest.md
+            data/buy_plan_latest.json
+            data/llm_analysis_latest.json
+          retention-days: 14
+          if-no-files-found: ignore
